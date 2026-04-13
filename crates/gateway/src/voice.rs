@@ -133,8 +133,10 @@ impl LiveTtsService {
             coqui: moltis_voice::CoquiTtsConfig {
                 endpoint: cfg.voice.tts.coqui.endpoint.clone(),
                 model: cfg.voice.tts.coqui.model.clone(),
-                speaker: None,
-                language: None,
+                speaker: cfg.voice.tts.coqui.speaker.clone(),
+                language: cfg.voice.tts.coqui.language.clone(),
+                voice_en: cfg.voice.tts.coqui.voice_en.clone(),
+                voice_zh: cfg.voice.tts.coqui.voice_zh.clone(),
             },
         }
     }

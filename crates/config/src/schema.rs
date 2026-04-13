@@ -525,6 +525,10 @@ pub struct VoiceCoquiTtsConfig {
     pub speaker: Option<String>,
     /// Language code for multilingual models.
     pub language: Option<String>,
+    /// Voice for English text (auto-detected). Overrides `speaker` for English.
+    pub voice_en: Option<String>,
+    /// Voice for Chinese text (auto-detected). Overrides `speaker` for Chinese.
+    pub voice_zh: Option<String>,
 }
 
 impl Default for VoiceCoquiTtsConfig {
@@ -534,6 +538,8 @@ impl Default for VoiceCoquiTtsConfig {
             model: None,
             speaker: None,
             language: None,
+            voice_en: None,
+            voice_zh: None,
         }
     }
 }

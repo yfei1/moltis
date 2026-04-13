@@ -24,6 +24,8 @@ pub struct CoquiTts {
     model: Option<String>,
     speaker: Option<String>,
     language: Option<String>,
+    voice_en: Option<String>,
+    voice_zh: Option<String>,
     client: Client,
 }
 
@@ -36,7 +38,25 @@ impl CoquiTts {
             model: config.model.clone(),
             speaker: config.speaker.clone(),
             language: config.language.clone(),
+            voice_en: config.voice_en.clone(),
+            voice_zh: config.voice_zh.clone(),
             client: Client::new(),
+        }
+    }
+
+    /// Auto-detect voice based on text language (CJK detection).
+    fn detect_voice(&self, text: &str) -> Option<&str> {
+        let has_cjk = text.chars().any(|c| {
+            matches!(c,
+                '\u{4E00}'..='\u{9FFF}'   // CJK Unified Ideographs
+                | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+                | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+            )
+        });
+        if has_cjk {
+            self.voice_zh.as_deref()
+        } else {
+            self.voice_en.as_deref()
         }
     }
 }
@@ -104,8 +124,13 @@ impl TtsProvider for CoquiTts {
             urlencoding::encode(&request.text)
         );
 
-        // Add speaker if specified
-        if let Some(speaker) = request.voice_id.as_ref().or(self.speaker.as_ref()) {
+        // Add speaker: request override > auto-detected by language > config default
+        if let Some(speaker) = request
+            .voice_id
+            .as_deref()
+            .or_else(|| self.detect_voice(&request.text))
+            .or(self.speaker.as_deref())
+        {
             url.push_str(&format!("&speaker_id={}", urlencoding::encode(speaker)));
         }
 

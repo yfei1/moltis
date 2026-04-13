@@ -108,8 +108,24 @@ impl SttProvider for WhisperCliStt {
         let model_path = self.get_model_path()?;
 
         // Write audio to temp file (whisper-cli needs a file path)
-        // Note: whisper-cli prefers WAV format, but handles others via ffmpeg
         let (_temp_file, audio_path) = cli_utils::write_temp_audio(&request.audio, request.format)?;
+
+        // whisper-cli -oj only creates JSON output for WAV files; convert if needed
+        let wav_path = audio_path.with_extension("wav");
+        let audio_path = if audio_path.extension().and_then(|e| e.to_str()) != Some("wav") {
+            Command::new("ffmpeg")
+                .args(["-y", "-i"])
+                .arg(&audio_path)
+                .arg(&wav_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .context("failed to run ffmpeg for WAV conversion")?;
+            wav_path.clone()
+        } else {
+            audio_path
+        };
 
         // Build command
         let mut cmd = Command::new(&binary);
@@ -118,10 +134,14 @@ impl SttProvider for WhisperCliStt {
         cmd.arg("-oj"); // Output JSON
         cmd.arg("--no-prints"); // Suppress progress output
 
-        // Language hint
-        if let Some(ref lang) = request.language.as_ref().or(self.language.as_ref()) {
-            cmd.arg("-l").arg(lang);
-        }
+        // Language: use configured/requested language, or "auto" for auto-detection
+        // (whisper-cli defaults to "en" if no -l flag is passed)
+        let lang = request
+            .language
+            .as_deref()
+            .or(self.language.as_deref())
+            .unwrap_or("auto");
+        cmd.arg("-l").arg(lang);
 
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -136,12 +156,21 @@ impl SttProvider for WhisperCliStt {
             return Err(anyhow!("whisper-cli failed: {}", stderr));
         }
 
-        // Parse JSON output
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        // whisper-cli writes JSON to <audio_path>.json (appends, not replaces extension)
+        // e.g. /tmp/audio.ogg -> /tmp/audio.ogg.json
+        let json_path = {
+            let mut s = audio_path.as_os_str().to_owned();
+            s.push(".json");
+            std::path::PathBuf::from(s)
+        };
+        let json_str = tokio::fs::read_to_string(&json_path)
+            .await
+            .context("failed to read whisper-cli JSON output file")?;
+        let _ = tokio::fs::remove_file(&json_path).await;
 
         // whisper-cli outputs JSON with transcription data
         let response: WhisperCliResponse =
-            serde_json::from_str(&stdout).context("failed to parse whisper-cli JSON output")?;
+            serde_json::from_str(&json_str).context("failed to parse whisper-cli JSON output")?;
 
         // Combine all segment texts
         let text = response
@@ -151,28 +180,8 @@ impl SttProvider for WhisperCliStt {
             .collect::<Vec<_>>()
             .join(" ");
 
-        // Extract words if available (from timestamps)
-        let words: Option<Vec<Word>> = if response
-            .transcription
-            .iter()
-            .any(|s| s.timestamps.is_some())
-        {
-            Some(
-                response
-                    .transcription
-                    .iter()
-                    .filter_map(|seg| seg.timestamps.as_ref())
-                    .flatten()
-                    .map(|ts| Word {
-                        word: ts.text.trim().to_string(),
-                        start: ts.offsets.from as f32 / 1000.0,
-                        end: ts.offsets.to as f32 / 1000.0,
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        // whisper-cli -oj provides segment-level offsets but not word-level timestamps
+        let words: Option<Vec<Word>> = None;
 
         Ok(Transcript {
             text,
@@ -200,18 +209,17 @@ struct WhisperCliResult {
     language: Option<String>,
 }
 
+// Actual whisper-cli -oj JSON format:
+// {
+//   "timestamps": {"from": "00:00:00,000", "to": "00:00:01,000"},
+//   "offsets": {"from": 0, "to": 1000},
+//   "text": " Hello"
+// }
 #[derive(Debug, Deserialize)]
 struct WhisperCliSegment {
     #[serde(default)]
     text: String,
-    #[serde(default)]
-    timestamps: Option<Vec<WhisperCliTimestamp>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WhisperCliTimestamp {
-    text: String,
-    offsets: WhisperCliOffsets,
+    offsets: Option<WhisperCliOffsets>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,17 +262,16 @@ mod tests {
 
     #[test]
     fn test_whisper_cli_response_parsing() {
+        // Matches actual whisper-cli -oj output format
         let json = r#"{
             "result": {
                 "language": "en"
             },
             "transcription": [
                 {
-                    "text": " Hello, how are you?",
-                    "timestamps": [
-                        {"text": " Hello", "offsets": {"from": 0, "to": 500}},
-                        {"text": " how", "offsets": {"from": 600, "to": 800}}
-                    ]
+                    "timestamps": {"from": "00:00:00,000", "to": "00:00:02,000"},
+                    "offsets": {"from": 0, "to": 2000},
+                    "text": " Hello, how are you?"
                 }
             ]
         }"#;
@@ -273,10 +280,8 @@ mod tests {
         assert_eq!(response.result.language, Some("en".into()));
         assert_eq!(response.transcription.len(), 1);
         assert_eq!(response.transcription[0].text, " Hello, how are you?");
-        assert_eq!(
-            response.transcription[0].timestamps.as_ref().unwrap().len(),
-            2
-        );
+        assert_eq!(response.transcription[0].offsets.as_ref().unwrap().from, 0);
+        assert_eq!(response.transcription[0].offsets.as_ref().unwrap().to, 2000);
     }
 
     #[test]
@@ -290,7 +295,7 @@ mod tests {
         let response: WhisperCliResponse = serde_json::from_str(json).unwrap();
         assert!(response.result.language.is_none());
         assert_eq!(response.transcription[0].text, "Hello");
-        assert!(response.transcription[0].timestamps.is_none());
+        assert!(response.transcription[0].offsets.is_none());
     }
 
     #[tokio::test]

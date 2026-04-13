@@ -109,22 +109,30 @@ impl LocalGgufEmbeddingProvider {
     }
 }
 
+/// Maximum context size for embedding. Must be large enough to handle the
+/// configured `chunk_size` after tokenisation (words → tokens is ~1.3–1.5×).
+const EMBED_N_CTX: u32 = 2048;
+
 /// Embed a text using the given model and backend. Must be called from a sync context.
 fn embed_sync(backend: &LlamaBackend, model: &LlamaModel, text: &str) -> Result<Vec<f32>> {
     let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(std::num::NonZeroU32::new(512))
+        .with_n_ctx(std::num::NonZeroU32::new(EMBED_N_CTX))
+        .with_n_ubatch(EMBED_N_CTX) // encoder models need all tokens in one ubatch
         .with_embeddings(true);
     let mut ctx = model
         .new_context(backend, ctx_params)
         .map_err(|e| anyhow::anyhow!("failed to create llama context: {e}"))?;
 
-    let tokens = model
+    let mut tokens = model
         .str_to_token(text, llama_cpp_2::model::AddBos::Always)
         .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
 
     if tokens.is_empty() {
         bail!("empty token sequence");
     }
+
+    // Truncate to context size — encoder models require all tokens in one ubatch.
+    tokens.truncate(EMBED_N_CTX as usize);
 
     let mut batch = LlamaBatch::new(tokens.len(), 1);
     for (i, &token) in tokens.iter().enumerate() {
